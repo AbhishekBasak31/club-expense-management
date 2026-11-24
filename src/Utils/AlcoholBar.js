@@ -162,7 +162,7 @@ export function buildConsumptionGrid({ view, from, to, products, barMovements, l
     for (const l of mine) { const b = per.get(view === "day" ? from : view === "year" ? String(l.day).slice(0, 7) : String(l.day)); if (b) b.sold += Number(l.ml) || 0; }
 
     let o = round3(opening), anyActivity = Math.abs(o) > EPS || mine.length > 0;
-    const cells = {}; let first = null, last = 0, soldAll = 0, consAll = 0, purAll = 0;
+    const cells = {}; let first = null, last = 0, soldAll = 0, consAll = 0, purAll = 0, countAll = 0;
     for (const b of buckets) {
       const x = per.get(b.key);
       const sold = round3(x.sold), other = round3(x.other);
@@ -170,13 +170,13 @@ export function buildConsumptionGrid({ view, from, to, products, barMovements, l
       const closing = round3(o + x.received + x.purchases + x.adj + x.count - sold - other);
       if ([x.received, x.adj, x.count, other, sold, x.purchases, x.openAdd].some((v) => Math.abs(v) > EPS)) anyActivity = true;
       cells[b.key] = { openingMl: o, purchasesMl: round3(x.purchases), soldMl: sold, closingMl: closing, consumptionMl: round3(sold + other) };
-      purAll += x.purchases;
+      purAll += x.purchases; countAll += x.count;
       if (first === null) first = o;
       last = closing; soldAll += sold; consAll += sold + other; o = closing;
     }
     if (!anyActivity) continue;
 
-    const row = { productId: id, productName: p.productName, alcoholType: p.alcoholType || "", unitMl: p.unitMl, costPerMl: Number(p.costPerMl) || 0, openingMl: first ?? 0, purchasesMl: round3(purAll), closingMl: last, soldMl: round3(soldAll), consumptionMl: round3(consAll) };
+    const row = { productId: id, productName: p.productName, alcoholType: p.alcoholType || "", unitMl: p.unitMl, costPerMl: Number(p.costPerMl) || 0, openingMl: first ?? 0, purchasesMl: round3(purAll), countMl: round3(countAll), closingMl: last, soldMl: round3(soldAll), consumptionMl: round3(consAll) };
     if (view === "day") {
       const byHour = {};
       for (const l of mine) {

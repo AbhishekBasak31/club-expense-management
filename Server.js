@@ -47,7 +47,7 @@ import AlcoholSalesRouter from "./src/Routers/AlcoholSales.route.js";
 
 import AlcoholKickbackRouter from "./src/Routers/AlcoholKickBack.route.js"
 import VendorPurchaseReportRouter from "./src/Routers/VendorPurchaseReport.route.js"
-
+import AuditReportRouter from "./src/Routers/AuditReport.routes.js"
 
 const app  = express();
 const PORT = process.env.PORT || 7000; 
@@ -166,6 +166,8 @@ app.use("/api/v1/alcohol-bar/", AlcoholBarRouter);
 app.use("/api/v1/alcohol-sales", AlcoholSalesRouter);
 app.use("/api/v1/alcohol-kickback", AlcoholKickbackRouter);
 app.use("/api/v1/vendor-purchase-report", VendorPurchaseReportRouter);
+app.use("/api/v1/audit-reports", AuditReportRouter);
+
 
 
 
