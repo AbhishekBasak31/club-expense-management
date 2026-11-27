@@ -1,16 +1,18 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // ALCOHOL KICKBACK — pure rules (no DB, no Express), so they are tested on their own.
 //
-// A DEAL is an arrangement with a brand. Two kinds:
+// A DEAL is an arrangement with a brand. Three kinds:
 //   sponsorship — the brand pays an AGREED AMOUNT for an event (e.g. Chivas sponsors the DJ of the Diwali party).
 //                 It can be billed once the event date has come.
 //   target      — the brand pays a REWARD if you BUY targetQty bottles of the brand between two dates. Missing the target
 //                 you may still bill for what you bought, by a FORCE CLOSE (reason required): the amount is suggested pro-rata
 //                 (reward × bought ÷ target) and can be edited, never above the reward.
+//   rate        — the brand pays a RATE PER BOTTLE (₹ × bottles bought) for the bottles you buy between two dates, with no minimum.
+//                 It can be billed once the period is over, or closed early (reason required) for what was bought so far.
 // A deal ends in one CLAIM (the bill raised to the brand). Receipts (and write-offs) are set against claims.
 //   outstanding = claim total − receipts − write-offs        ledger of a brand = claims − receipts − write-offs
 // ─────────────────────────────────────────────────────────────────────────────
-export const DEAL_TYPES = ["sponsorship", "target"];
+export const DEAL_TYPES = ["sponsorship", "target", "rate"];
 export const EPS = 0.005;
 export const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 export const isRealDate = (s) => {
@@ -31,6 +33,10 @@ export function validateDeal(d) {
   if (d.type === "sponsorship") {
     if (!isRealDate(d.eventDate)) return "Event date must be a real date (YYYY-MM-DD).";
     if (!(Number(d.agreedAmount) > 0)) return "Agreed amount must be above 0.";
+  } else if (d.type === "rate") {
+    if (!isRealDate(d.from) || !isRealDate(d.to)) return "From and to must be real dates (YYYY-MM-DD).";
+    if (d.from > d.to) return "'From' must not be after 'to'.";
+    if (!(Number(d.ratePerBottle) > 0)) return "Rate per bottle must be above 0.";
   } else {
     if (!isRealDate(d.from) || !isRealDate(d.to)) return "From and to must be real dates (YYYY-MM-DD).";
     if (d.from > d.to) return "'From' must not be after 'to'.";
@@ -109,6 +115,7 @@ export function dealState(deal, { claim = null, balance = null, boughtQty = 0, t
   if (deal.status === "cancelled") return { state: "cancelled" };
   if (claim) return { state: balance?.status === "closed" ? "closed" : "claimed" };
   if (deal.type === "sponsorship") return { state: today >= deal.eventDate ? "ready" : "upcoming" };
+  if (deal.type === "rate") return { state: today < deal.from ? "upcoming" : today <= deal.to ? "running" : Number(boughtQty) > 0 ? "ready" : "no-purchases" };
   const p = targetProgress({ targetQty: deal.targetQty, boughtQty, from: deal.from, to: deal.to, today });
   return { state: p.state === "met" ? "ready" : p.state, progress: p };
 }
@@ -119,6 +126,16 @@ export function planClaim(deal, { boughtQty = 0, body = {}, today }) {
   if (deal.type === "sponsorship") {
     if (today < deal.eventDate) return { error: "The event has not happened yet — bill it on or after the event date." };
     return { amount: round2(deal.agreedAmount), basis: "full" };
+  }
+  if (deal.type === "rate") {
+    if (!(Number(boughtQty) > 0)) return { error: "Nothing was bought in this period, so there is nothing to bill." };
+    const amount = round2(Number(boughtQty) * Number(deal.ratePerBottle));
+    if (today <= deal.to) {
+      if (!body.forced) return { error: `The period runs to ${deal.to} — use Close now to bill what was bought so far.` };
+      if (!String(body.forceReason || "").trim()) return { error: "A reason is required to close a deal early." };
+      return { amount, basis: "forced" };
+    }
+    return { amount, basis: "full" };
   }
   const met = Number(boughtQty) >= Number(deal.targetQty);
   if (met) return { amount: round2(deal.rewardAmount), basis: "full" };

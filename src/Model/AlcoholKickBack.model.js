@@ -9,7 +9,7 @@ import mongoose from "mongoose";
 // Dates are plain "YYYY-MM-DD" strings, so no time zone can move them.
 // ─────────────────────────────────────────────────────────────────
 const DealSchema = new mongoose.Schema({
-  type        : { type: String, enum: ["sponsorship", "target"], required: true },
+  type        : { type: String, enum: ["sponsorship", "target", "rate"], required: true },
   brandId     : { type: mongoose.Schema.Types.ObjectId, ref: "Brand", required: true },
   brandName   : { type: String, required: true, trim: true },
   title       : { type: String, required: true, trim: true },          // the event name, or the name of the target
@@ -22,6 +22,8 @@ const DealSchema = new mongoose.Schema({
   to          : { type: String, default: "" },
   targetQty   : { type: Number, default: 0, min: 0 },                  // bottles
   rewardAmount: { type: Number, default: 0, min: 0 },
+  // rate (uses from / to and productIds too)
+  ratePerBottle: { type: Number, default: 0, min: 0 },                 // ₹ earned for every bottle bought
   productIds  : [{ type: mongoose.Schema.Types.ObjectId, ref: "Product" }],   // empty = every product of the brand
   status      : { type: String, enum: ["active", "cancelled"], default: "active" },
   createdBy   : { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
@@ -31,7 +33,7 @@ DealSchema.index({ brandId: 1, type: 1 });
 const ClaimSchema = new mongoose.Schema({
   claimNo     : { type: String, required: true, unique: true },
   dealId      : { type: mongoose.Schema.Types.ObjectId, ref: "AlcoholKickbackDeal", required: true },
-  dealType    : { type: String, enum: ["sponsorship", "target"], required: true },
+  dealType    : { type: String, enum: ["sponsorship", "target", "rate"], required: true },
   brandId     : { type: mongoose.Schema.Types.ObjectId, ref: "Brand", required: true },
   brandName   : { type: String, default: "" },
   title       : { type: String, default: "" },

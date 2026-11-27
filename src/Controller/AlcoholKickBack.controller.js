@@ -7,6 +7,7 @@ import {
   round2, isRealDate, todayKey, daysBetween, validateDeal, countBottles, splitLines, norm, targetProgress, suggestClaim,
   claimTotals, claimBalance, dealState, planClaim, buildLedger,
 } from "../Utils/AlcoholKickBack.js";
+
 // ─────────────────────────────────────────────────────────────────────────────
 // BRAND KICKBACK — deals, claims (the bill raised to the brand), receipts, and the brand ledger.
 // Rules live in Utils/AlcoholKickback.js. The bottles bought for a target are counted live from the purchase bills
@@ -28,7 +29,7 @@ async function matchContext(deal) {
 
 // one pass over the purchase bills for every target deal given
 async function boughtByDeal(deals) {
-  const targets = deals.filter((d) => d.type === "target");
+  const targets = deals.filter((d) => d.type === "target" || d.type === "rate");   // both count bottles bought in a window
   if (!targets.length) return new Map();
   const from = targets.map((d) => d.from).sort()[0], to = targets.map((d) => d.to).sort().at(-1);
   const rows = await loadPurchaseRows(from, to);
@@ -50,7 +51,7 @@ async function describeDeals(deals, today) {
     const balance = claim ? claimBalance(claim, receipts) : null;
     const boughtQty = bought.get(String(d._id)) ?? 0;
     const st = dealState(d, { claim, balance, boughtQty, today });
-    const suggested = d.type === "target" && !claim ? suggestClaim({ rewardAmount: d.rewardAmount, targetQty: d.targetQty, boughtQty }) : d.type === "sponsorship" ? d.agreedAmount : null;
+    const suggested = d.type === "target" && !claim ? suggestClaim({ rewardAmount: d.rewardAmount, targetQty: d.targetQty, boughtQty }) : d.type === "rate" ? round2(boughtQty * (d.ratePerBottle || 0)) : d.type === "sponsorship" ? d.agreedAmount : null;
     return { ...d, ...st, boughtQty, suggestedAmount: suggested, claim: claim ? { ...claim, ...balance } : null };
   });
 }
@@ -69,9 +70,10 @@ export const getDeals = async (req, res) => {
 const dealFields = (b) => ({
   type: b.type, brandId: b.brandId, brandName: text(b.brandName), title: text(b.title), notes: text(b.notes),
   eventDate: b.type === "sponsorship" ? text(b.eventDate) : "", agreedAmount: b.type === "sponsorship" ? round2(b.agreedAmount) : 0,
-  from: b.type === "target" ? text(b.from) : "", to: b.type === "target" ? text(b.to) : "",
+  from: b.type === "target" || b.type === "rate" ? text(b.from) : "", to: b.type === "target" || b.type === "rate" ? text(b.to) : "",
   targetQty: b.type === "target" ? Number(b.targetQty) : 0, rewardAmount: b.type === "target" ? round2(b.rewardAmount) : 0,
-  productIds: b.type === "target" && Array.isArray(b.productIds) ? b.productIds : [],
+  ratePerBottle: b.type === "rate" ? round2(b.ratePerBottle) : 0,
+  productIds: (b.type === "target" || b.type === "rate") && Array.isArray(b.productIds) ? b.productIds : [],
 });
 
 export const createDeal = async (req, res) => {
@@ -105,7 +107,7 @@ export const cancelDeal = async (req, res) => {
 export const getDealPurchases = async (req, res) => {
   const deal = await AlcoholKickbackDeal.findById(req.params.id).lean();
   if (!deal) return sendError(res, "Deal not found.", 404);
-  if (deal.type !== "target") return sendError(res, "Only a target deal counts purchases.");
+  if (deal.type !== "target" && deal.type !== "rate") return sendError(res, "Only a target or rate deal counts purchases.");
   const ctx = await matchContext(deal);
   const { matched, other } = splitLines(await loadPurchaseRows(deal.from, deal.to), ctx, deal.from, deal.to);
   const view = (r) => ({ date: new Date(r.date).toISOString().slice(0, 10), billNo: r.billNo || "", reference: r.referenceNumber || "", item: r.alcoholName, vendor: r.vendorName || "", qty: Number(r.qty) || 0 });
@@ -124,7 +126,7 @@ export const getDashboard = async (req, res) => {
   const receipts = await AlcoholKickbackReceipt.find({}).lean();
   const ready = deals.filter((d) => d.state === "ready");
   const needsForce = deals.filter((d) => d.state === "ended-short");
-  const running = deals.filter((d) => d.state === "running" || (d.type === "target" && d.state === "upcoming"));
+  const running = deals.filter((d) => d.state === "running" || ((d.type === "target" || d.type === "rate") && d.state === "upcoming"));
   const awaiting = claims.map((c) => ({ ...c, ...claimBalance(c, receipts), ageDays: daysBetween(c.claimDate, today) })).filter((c) => c.outstanding > 0.005).sort((a, b) => b.ageDays - a.ageDays);
   const month = monthOf(today);
   return sendSuccess(res, {
@@ -152,7 +154,7 @@ export const createClaim = async (req, res) => {
   if (!isRealDate(claimDate)) return sendError(res, "Claim date must be a real date (YYYY-MM-DD).");
   const gst = b.gstPercent === undefined || b.gstPercent === null || b.gstPercent === "" ? 0 : Number(b.gstPercent);
   if (!Number.isFinite(gst) || gst < 0 || gst > 100) return sendError(res, "GST % must be between 0 and 100 (or left empty).");
-  const boughtQty = deal.type === "target" ? (await boughtByDeal([deal])).get(String(deal._id)) ?? 0 : 0;
+  const boughtQty = deal.type === "target" || deal.type === "rate" ? (await boughtByDeal([deal])).get(String(deal._id)) ?? 0 : 0;
   const plan = planClaim(deal, { boughtQty, body: b, today });
   if (plan.error) return sendError(res, plan.error);
   const t = claimTotals(plan.amount, gst);
