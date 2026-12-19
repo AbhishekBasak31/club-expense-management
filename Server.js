@@ -14,7 +14,7 @@ import DB_Connection from "./src/Db/Db.js";
 import { errorHandler, notFound } from "./src/Middleware/Error.middleware.js";
 
 // ── Module routers ───────────────────────────────────────────────
-import AuthRouter       from "./src/Routers/User.routes.js";
+import Auth      from "./src/Routers/User.routes.js";
 import VendorRouter     from "./src/Routers/Vendor.routes.js";
 import BrandRouter      from "./src/Routers/Brand.routes.js";
 import CategoryRouter   from "./src/Routers/Catagory.routes.js";
@@ -133,7 +133,7 @@ app.get("/api/health", (req, res) =>
 );
 
 // ── API routes ───────────────────────────────────────────────────
-app.use("/api/v1/auth",                AuthRouter);
+app.use("/api/v1/auth",               Auth);
 app.use("/api/v1/vendors",             VendorRouter);
 app.use("/api/v1/brands",              BrandRouter);
 app.use("/api/v1/categories",          CategoryRouter);
