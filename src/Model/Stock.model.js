@@ -45,6 +45,10 @@ const StockEntrySchema = new mongoose.Schema(
         day    : { type: Number, required: true, min: 1, max: 31 },
         qty    : { type: Number, required: true, min: 0 },
         remark : { type: String, default: "" },
+        // Where the stock went: the Main Store (held there, counted at the daily Main Store closing) or Staff Food
+        // (issued straight to the staff kitchen). A day can hold one entry for each. Entries saved before this
+        // field existed have none — they count as the Main Store.
+        destination : { type: String, enum: ["main-store", "staff-food"], default: "main-store" },
       }],
       default: [],
     },

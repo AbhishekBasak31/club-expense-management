@@ -3,6 +3,8 @@ import { ExpenseEntry } from "../Model/Expense.modal.js";
 import { Product } from "../Model/product.model.js";
 import { Category } from "../Model/catagory.model.js";
 import { Breakage } from "../Model/Crockery.Breakage.modal.js";
+import { MainStoreDay } from "../Model/MainStoreDay.modal.js";
+import { StaffFoodDay } from "../Model/StaffFoodDay.modal.js";
 import { sendSuccess, sendError } from "../Utils/Apirespondse.js";
 
 // Previous calendar month, as "YYYY-MM" — used to roll a product's
@@ -31,6 +33,67 @@ function daysInMonth(month) {
   return new Date(y, m, 0).getDate();
 }
 
+// ── Alcohol has its own Alcohol Stock List — it never appears on this one. Same rule that list uses: the product's
+// Sub Category is "Alcohol". ──
+const ALCOHOL_RE = /^\s*alcohol\s*$/i;
+export const stockListProductFilter = () => ({ isActive: true, expenseType: { $ne: "capital" }, subCategoryName: { $not: ALCOHOL_RE } });
+
+// ── Stock Allocation destinations ──
+export const DESTINATIONS = ["main-store", "staff-food"];
+const DEST_LABEL = { "main-store": "Main Store", "staff-food": "Staff Food" };
+export const destOf = (a) => (a?.destination === "staff-food" ? "staff-food" : "main-store");   // old entries = Main Store
+const round3 = (n) => Math.round((Number(n) + Number.EPSILON) * 1000) / 1000;
+const isRealDate = (s) => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(s))) return false;
+  const d = new Date(`${s}T00:00:00.000Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
+};
+
+// One Stock List row — the same shape for the list and for every allocation response.
+function shapeRow(p, mainCat, stock, prev, rawCurrentStock) {
+  // Stock Allocation — day-by-day quantity allocated within this month (see allocateStock below) is deducted from
+  // Current Stock, so "Current Stock" always means "what is still available to allocate", not the raw purchased total.
+  // Consumption derives from it, so no separate consumption adjustment is needed.
+  const dailyAllocations = (stock?.dailyAllocations || []).map((a) => ({ day: a.day, qty: a.qty, remark: a.remark || "", destination: destOf(a) }));
+  const allocMainStore = round3(dailyAllocations.filter((a) => a.destination === "main-store").reduce((t, a) => t + (a.qty || 0), 0));
+  const allocStaffFood = round3(dailyAllocations.filter((a) => a.destination === "staff-food").reduce((t, a) => t + (a.qty || 0), 0));
+  const currentStock = round3(rawCurrentStock - allocMainStore - allocStaffFood);
+  // Opening Stock: this month's saved figure if one was entered, otherwise last month's closing stock rolls forward,
+  // otherwise 0 (first month this product has ever been tracked).
+  const openingStock = stock?.openingStock ?? prev?.closingStock ?? 0;
+  const closingStock = stock?.closingStock ?? 0;
+  const consumption = (openingStock + currentStock) - closingStock;
+  return {
+    productId:        String(p._id),
+    productCode:      p.productCode || "",
+    productName:      p.name,
+    hsnCode:          p.hsnCode || "",
+    uomName:          p.uomName || "",
+    groupHeadName:    mainCat?.groupHeadName || "",
+    groupName:        mainCat?.groupName || "",
+    mainCategoryName: p.mainCategoryName || "",
+    subCategoryName:  p.subCategoryName || "",
+    baseCategoryName: p.baseCategoryName || "",
+    openingStock, currentStock, consumption, closingStock,
+    closingStockPartialMl: stock?.closingStockPartialMl || 0,
+    dailyAllocations, allocMainStore, allocStaffFood,
+    rate:             Number(p.currentPrice ?? p.purchasePrice ?? 0) || 0,   // for the stock values on the KPI cards
+    reorderLevel:     p.reorderLevel || 0,
+  };
+}
+
+// Everything ever bought of ONE product up to today (final Purchase entries, never vouchers), matched by name.
+async function purchasedQtyOf(product) {
+  const agg = await ExpenseEntry.aggregate([
+    { $match: { status: "final", date: { $lte: new Date() } } },
+    { $unwind: "$items" },
+    { $match: { "items.isVoucher": { $ne: true } } },
+    { $match: { "items.description": { $regex: `^\\s*${normName(product.name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*$`, $options: "i" } } },
+    { $group: { _id: null, totalQty: { $sum: { $ifNull: ["$items.qty", 0] } } } },
+  ]).allowDiskUse(true);
+  return agg[0]?.totalQty || 0;
+}
+
 
 // ─────────────────────────────────────────────────────────────────
 // GET /api/v1/stock?month=YYYY-MM
@@ -54,7 +117,7 @@ export const getStockList = async (req, res) => {
     // pages able to edit the same StockEntry documents would risk one
     // page's save silently overwriting the other's, so this list simply
     // never shows CAPEX products at all.
-    Product.find({ isActive: true, expenseType: { $ne: "capital" } }).sort({ name: 1 }).lean(),
+    Product.find(stockListProductFilter()).sort({ name: 1 }).lean(),
 
     // Resolves Group Head / Group for each product via its Main
     // Category — Product itself only links to Main/Sub/Base directly;
@@ -84,46 +147,13 @@ export const getStockList = async (req, res) => {
   const prevStockMap = new Map(prevStockRows.map((s) => [String(s.productId), s]));
   const mainCatMap   = new Map(mainCategories.map((c) => [String(c._id), c]));
 
-  const rows = products.map((p) => {
-    const stock = stockMap.get(String(p._id));
-    const prev  = prevStockMap.get(String(p._id));
-    const mainCat = p.mainCategoryId ? mainCatMap.get(String(p.mainCategoryId)) : null;
-
-    const rawCurrentStock = purchaseMap.get(normName(p.name)) || 0;
-    // Stock Allocation — day-by-day quantity allocated within this
-    // month (see allocateStock below) is deducted from Current Stock
-    // here, so "Current Stock" always means "what's actually still
-    // available to allocate," not the raw all-time purchased total.
-    // Consumption then naturally reflects this too, since it's derived
-    // from currentStock below — no separate consumption adjustment
-    // needed.
-    const dailyAllocations = stock?.dailyAllocations || [];
-    const totalAllocated = dailyAllocations.reduce((s, a) => s + (a.qty || 0), 0);
-    const currentStock = rawCurrentStock - totalAllocated;
-    // Opening Stock: this month's saved figure if one was entered,
-    // otherwise last month's closing stock rolls forward automatically,
-    // otherwise 0 (first month this product has ever been tracked).
-    const openingStock = stock?.openingStock ?? prev?.closingStock ?? 0;
-    const closingStock = stock?.closingStock ?? 0;
-    // Consumption = (Opening + Current) - Closing.
-    const consumption  = (openingStock + currentStock) - closingStock;
-
-    return {
-      productId:        String(p._id),
-      productCode:       p.productCode || "",
-      productName:       p.name,
-      hsnCode:           p.hsnCode || "",
-      uomName:           p.uomName || "",
-      groupHeadName:     mainCat?.groupHeadName || "",
-      groupName:         mainCat?.groupName || "",
-      mainCategoryName:  p.mainCategoryName || "",
-      subCategoryName:   p.subCategoryName || "",
-      baseCategoryName:  p.baseCategoryName || "",
-      openingStock, currentStock, consumption, closingStock,
-      dailyAllocations,
-      reorderLevel:      p.reorderLevel || 0,
-    };
-  });
+  const rows = products.map((p) => shapeRow(
+    p,
+    p.mainCategoryId ? mainCatMap.get(String(p.mainCategoryId)) : null,
+    stockMap.get(String(p._id)),
+    prevStockMap.get(String(p._id)),
+    purchaseMap.get(normName(p.name)) || 0,
+  ));
 
   return sendSuccess(res, rows);
 };
@@ -260,56 +290,96 @@ export const allocateStock = async (req, res) => {
   const product = await Product.findById(productId).lean();
   if (!product) return sendError(res, "Product not found.", 404);
 
-  const asOf = new Date();
-  const [purchaseAgg, stock, prev, mainCategories] = await Promise.all([
-    ExpenseEntry.aggregate([
-      { $match: { status: "final", date: { $lte: asOf } } },
-      { $unwind: "$items" },
-      { $match: { "items.isVoucher": { $ne: true } } },
-      { $match: { "items.description": { $regex: `^\\s*${normName(product.name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*$`, $options: "i" } } },
-      { $group: { _id: null, totalQty: { $sum: { $ifNull: ["$items.qty", 0] } } } },
-    ]).allowDiskUse(true),
+  if (ALCOHOL_RE.test(product.subCategoryName || "")) return sendError(res, "Alcohol is allocated from the Alcohol Stock List.");
+  for (const a of allocations) if (a.destination !== undefined && !DESTINATIONS.includes(a.destination)) return sendError(res, `Day ${a.day}: destination must be main-store or staff-food.`);
+  const [rawCurrentStock, prev, mainCategories] = await Promise.all([
+    purchasedQtyOf(product),
+    StockEntry.findOne({ productId, month: prevMonthKey(month) }).lean(),
+    Category.find({ level: "main" }).lean(),
+  ]);
+  const totalRequested = allocations.reduce((s, a) => s + a.qty, 0);
+  if (totalRequested > rawCurrentStock) {
+    return sendError(res, `Total allocated (${totalRequested}) exceeds Current Qty (${rawCurrentStock}) available for this product.`);
+  }
+  const clean = allocations.map((a) => ({ day: a.day, qty: a.qty, remark: a.remark || "", destination: a.destination || "main-store" }));
+  const updated = await StockEntry.findOneAndUpdate(
+    { productId, month },
+    { $set: { dailyAllocations: clean } },
+    { new: true, upsert: true, runValidators: true }
+  ).lean();
+  const mainCat = product.mainCategoryId ? mainCategories.find((c) => String(c._id) === String(product.mainCategoryId)) : null;
+  return sendSuccess(res, shapeRow(product, mainCat, updated, prev, rawCurrentStock), "Stock allocation saved.");
+};
+
+// ─────────────────────────────────────────────────────────────────
+// POST /api/v1/stock/allocation — ONE allocate / un-allocate action, for the Main Store or for Staff Food.
+// body: { productId, date: "YYYY-MM-DD", destination: "main-store"|"staff-food", action: "allocate"|"unallocate", qty, remark? }
+//
+//   allocate    moves qty out of the available Current Stock into the destination for that date (never more than is available).
+//   unallocate  brings qty back from that destination on that date (never more than was allocated there on that date).
+//
+// Stock allocated to the Main Store is what the daily Main Store closing counts; Staff Food is issued straight to the
+// staff kitchen. A Main Store day that is already closed cannot be changed — reopen it first. Returns the updated row.
+// ─────────────────────────────────────────────────────────────────
+export const allocationAction = async (req, res) => {
+  const { productId, date, destination, action, remark } = req.body;
+  const qty = Number(req.body.qty);
+  if (!productId) return sendError(res, "productId is required.");
+  if (!isRealDate(date)) return sendError(res, "A valid date (YYYY-MM-DD) is required.");
+  if (!DESTINATIONS.includes(destination)) return sendError(res, "Choose Main Store or Staff Food.");
+  if (action !== "allocate" && action !== "unallocate") return sendError(res, "action must be allocate or unallocate.");
+  if (!Number.isFinite(qty) || qty <= 0) return sendError(res, "Enter a quantity greater than 0.");
+
+  const product = await Product.findById(productId).lean();
+  if (!product) return sendError(res, "Product not found.", 404);
+  if (ALCOHOL_RE.test(product.subCategoryName || "")) return sendError(res, "Alcohol is allocated from the Alcohol Stock List.");
+
+  if (destination === "main-store") {
+    const last = await MainStoreDay.findOne({ status: "closed" }).sort({ date: -1 }).select("date").lean();
+    const lastKey = last ? last.date.toISOString().slice(0, 10) : null;
+    if (lastKey && date <= lastKey) return sendError(res, `The Main Store day ${lastKey} is closed — ${date === lastKey ? "reopen it to change it" : "this date is before it"}.`, 409);
+  }
+
+  if (destination === "staff-food") {
+    const last = await StaffFoodDay.findOne({ status: "closed" }).sort({ date: -1 }).select("date").lean();
+    const lastKey = last ? last.date.toISOString().slice(0, 10) : null;
+    if (lastKey && date <= lastKey) return sendError(res, `The Staff Food day ${lastKey} is closed — ${date === lastKey ? "reopen it to change it" : "this date is before it"}.`, 409);
+  }
+
+  const month = date.slice(0, 7);
+  const day = Number(date.slice(8, 10));
+  const [rawCurrentStock, stock, prev, mainCategories] = await Promise.all([
+    purchasedQtyOf(product),
     StockEntry.findOne({ productId, month }).lean(),
     StockEntry.findOne({ productId, month: prevMonthKey(month) }).lean(),
     Category.find({ level: "main" }).lean(),
   ]);
 
-  const rawCurrentStock = purchaseAgg[0]?.totalQty || 0;
-  const totalRequested = allocations.reduce((s, a) => s + a.qty, 0);
-  if (totalRequested > rawCurrentStock) {
-    return sendError(res, `Total allocated (${totalRequested}) exceeds Current Qty (${rawCurrentStock}) available for this product.`);
+  const list = (stock?.dailyAllocations || []).map((a) => ({ day: a.day, qty: a.qty, remark: a.remark || "", destination: destOf(a) }));
+  const entry = list.find((a) => a.day === day && a.destination === destination);
+  const totalAllocated = list.reduce((t, a) => t + (a.qty || 0), 0);
+
+  if (action === "allocate") {
+    const available = round3(rawCurrentStock - totalAllocated);
+    if (qty > available + 1e-9) return sendError(res, `Only ${available} is available to allocate (Current Qty).`);
+    if (entry) { entry.qty = round3(entry.qty + qty); if (remark) entry.remark = remark; }
+    else list.push({ day, qty: round3(qty), remark: remark || "", destination });
+  } else {
+    const have = entry?.qty || 0;
+    if (qty > have + 1e-9) return sendError(res, `Only ${have} is allocated to ${DEST_LABEL[destination]} on ${date}.`);
+    entry.qty = round3(have - qty);
+    if (remark) entry.remark = remark;
   }
+  const kept = list.filter((a) => a.qty > 1e-9).sort((a, b) => a.day - b.day || a.destination.localeCompare(b.destination));
 
   const updated = await StockEntry.findOneAndUpdate(
     { productId, month },
-    { $set: { dailyAllocations: allocations } },
+    { $set: { dailyAllocations: kept } },
     { new: true, upsert: true, runValidators: true }
-  );
+  ).lean();
 
-  const mainCat = product.mainCategoryId
-    ? mainCategories.find((c) => String(c._id) === String(product.mainCategoryId))
-    : null;
-  const openingStock = updated.openingStock ?? prev?.closingStock ?? 0;
-  const closingStock = updated.closingStock ?? 0;
-  const currentStock = rawCurrentStock - totalRequested;
-  const consumption  = (openingStock + currentStock) - closingStock;
-
-  return sendSuccess(res, {
-    productId:        String(product._id),
-    productCode:       product.productCode || "",
-    productName:       product.name,
-    hsnCode:           product.hsnCode || "",
-    uomName:           product.uomName || "",
-    groupHeadName:     mainCat?.groupHeadName || "",
-    groupName:         mainCat?.groupName || "",
-    mainCategoryName:  product.mainCategoryName || "",
-    subCategoryName:   product.subCategoryName || "",
-    baseCategoryName:  product.baseCategoryName || "",
-    openingStock, currentStock, consumption, closingStock,
-    closingStockPartialMl: updated.closingStockPartialMl || 0,
-    dailyAllocations: updated.dailyAllocations || [],
-    reorderLevel: product.reorderLevel || 0,
-  }, "Stock allocation saved.");
+  const mainCat = product.mainCategoryId ? mainCategories.find((c) => String(c._id) === String(product.mainCategoryId)) : null;
+  return sendSuccess(res, shapeRow(product, mainCat, updated, prev, rawCurrentStock), action === "allocate" ? `Allocated to ${DEST_LABEL[destination]}.` : `Un-allocated from ${DEST_LABEL[destination]}.`);
 };
 
 // ─────────────────────────────────────────────────────────────────
@@ -345,7 +415,7 @@ export const getConsumptionList = async (req, res) => {
     // appear on the standard Consumption page either, since their
     // "consumption" (breakage) and stock figures live on the dedicated
     // CAPEX Item Stock List / Monthly Breakage Report instead.
-    Product.find({ isActive: true, expenseType: { $ne: "capital" } }).sort({ name: 1 }).lean(),
+    Product.find(stockListProductFilter()).sort({ name: 1 }).lean(),
     Category.find({ level: "main" }).lean(),
   ]);
   const mainCatMap = new Map(mainCategories.map((c) => [String(c._id), c]));
